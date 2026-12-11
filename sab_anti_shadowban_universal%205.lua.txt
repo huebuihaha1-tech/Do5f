@@ -50,7 +50,7 @@ local Config = {
 
     -- Thông báo Discord khi đạt Rebirth mục tiêu (dán link webhook của bạn vào đây)
     EnableWebhook = true,
-    WebhookUrl = "https://discord.com/api/webhooks/1525137528808673300/UerH6U7DyljoHv1XKx8bfIE0JIPqg282oWzERvm8PgpILff4ZMxTffdMmWDicmAUdXEk",
+    WebhookUrl = "",
 
     -- Hiển thị ESP vị trí Base của mình & Mục tiêu (Target) đang đi tới
     EnableESP = true,
