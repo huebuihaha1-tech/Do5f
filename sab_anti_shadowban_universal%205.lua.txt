@@ -1,0 +1,2172 @@
+-- language: Luau, file: sab_anti_shadowban_universal.lua, target: Roblox Client
+repeat task.wait() until game:IsLoaded()
+
+local Players = game:GetService("Players")
+local GuiService = game:GetService("GuiService")
+local PathfindingService = game:GetService("PathfindingService")
+
+local LocalPlayer = Players.LocalPlayer or Players.PlayerAdded:Wait()
+if not LocalPlayer.Character then
+    LocalPlayer.CharacterAdded:Wait()
+end
+
+repeat
+    task.wait(0.4)
+until LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart") and LocalPlayer.Character:FindFirstChildOfClass("Humanoid")
+task.wait(2.5)
+
+-- ============================================================================
+-- 0. KHÓA PHIÊN CHẠY & DỌN DẸP ESP CŨ KHI CHẠY LẠI
+-- ============================================================================
+local CurrentSessionId = tostring(os.clock()) .. "_" .. tostring(math.random(100000, 999999))
+local SharedEnv = (typeof(getgenv) == "function" and getgenv()) or _G
+if SharedEnv.SAB_CleanupOldSession then
+    pcall(SharedEnv.SAB_CleanupOldSession)
+end
+SharedEnv.SAB_ActiveSessionId = CurrentSessionId
+
+local ActiveConnections = {}
+local CreatedESPInstances = {}
+
+local function AddConnection(conn)
+    if conn then
+        table.insert(ActiveConnections, conn)
+    end
+    return conn
+end
+
+local function IsSessionActive()
+    return SharedEnv.SAB_ActiveSessionId == CurrentSessionId
+end
+
+-- ============================================================================
+-- 1. CẤU HÌNH ANTI-SHADOWBAN, ESP & TỰ ĐỘNG QUAY VỀ BASE NHẬN TIỀN
+-- ============================================================================
+local Config = {
+    Enabled = true,
+    TargetMaxRebirth = 10,
+    -- Banner trạng thái: chỉ hiện nhân vật đang làm gì
+    EnableStatusBanner = true,
+
+    -- Thông báo Discord khi đạt Rebirth mục tiêu (dán link webhook của bạn vào đây)
+    EnableWebhook = true,
+    WebhookUrl = "https://discord.com/api/webhooks/1525137528808673300/UerH6U7DyljoHv1XKx8bfIE0JIPqg282oWzERvm8PgpILff4ZMxTffdMmWDicmAUdXEk",
+
+    -- Hiển thị ESP vị trí Base của mình & Mục tiêu (Target) đang đi tới
+    EnableESP = true,
+
+    -- Mua đón đầu Pet của các cấp Rebirth sau (currentRb + 2 -> 10)
+    PreBuyFutureRebirthPets = true,
+    MaxTotalOwnedPetsInBase = 12,
+
+    -- Tự động mua 1 con Pet rẻ khởi đầu nếu acc mới tinh ($100) và trong nhà chưa có Pet nào
+    AllowStarterPetWhenEmpty = false,
+
+    -- Chống AFK văng Server VIP mỗi 4 - 5 phút
+    Enable5MinKeepAlive = true,
+    MinKeepAliveInterval = 240,
+    MaxKeepAliveInterval = 310,
+
+    -- Chống Shadowban
+    MaxFailedBuyAttempts = 2,
+    ShadowbanCooldown = 10.0,
+
+    AutoCollectCash = true,
+
+    BaseRadius = 68.0,
+    CollectTouchRadius = 2.6,
+    MaxPromptDistance = 6.5,
+
+    ScanDelay = 0.75,
+    CollectDelay = 0.85,
+    RebirthDelay = 1.8,
+    RebirthCooldown = 60.0,
+}
+
+local State = {
+    BusyTask = false,
+    CurrentJob = "Idle",
+    LastActiveWorkTime = os.clock(),
+    NextKeepAliveTime = os.clock() + math.random(240, 310),
+    HomeAnchorPos = nil,
+    MyBaseContainer = nil,
+    LastBaseRefresh = 0,
+    CachedOtherBases = {},
+    PatrolIndex = 1,
+    StarterPetBought = false,
+    LastRebirth = -1,
+    LastRebirthAttempt = 0,
+    GlobalPurchasedLock = {},
+    PendingTransitLock = {},
+    BoughtModels = {},
+    FailedBuyCount = {},
+    Finished = false,
+    LastBaseVerify = 0,
+    StatusText = "Đang khởi động...",
+    WebhookSent = false,
+    StartClock = os.clock(),
+}
+
+SharedEnv.SAB_CleanupOldSession = function()
+    Config.Enabled = false
+    State.Finished = true
+    for _, conn in ipairs(ActiveConnections) do
+        pcall(function() conn:Disconnect() end)
+    end
+    table.clear(ActiveConnections)
+    for _, inst in ipairs(CreatedESPInstances) do
+        pcall(function() inst:Destroy() end)
+    end
+    table.clear(CreatedESPInstances)
+end
+
+local function ResetKeepAliveTimer()
+    State.LastActiveWorkTime = os.clock()
+    State.NextKeepAliveTime = os.clock() + math.random(Config.MinKeepAliveInterval, Config.MaxKeepAliveInterval)
+end
+
+-- ============================================================================
+-- STATUS BANNER: chỉ hiển thị nhân vật đang làm gì
+-- ============================================================================
+local TweenService = game:GetService("TweenService")
+local StatusLabel, StatusDot, StatusStroke = nil, nil, nil
+
+local function StatusColor(text)
+    local low = tostring(text):lower()
+    if low:find("rebirth", 1, true) then return Color3.fromRGB(190, 120, 255) end
+    if low:find("mua", 1, true) then return Color3.fromRGB(255, 190, 60) end
+    if low:find("thu", 1, true) or low:find("base", 1, true) or low:find("tuần tra", 1, true) then
+        return Color3.fromRGB(70, 235, 140)
+    end
+    if low:find("chờ", 1, true) or low:find("khởi động", 1, true) then
+        return Color3.fromRGB(150, 160, 175)
+    end
+    return Color3.fromRGB(80, 200, 255)
+end
+
+local function SetStatus(text)
+    State.StatusText = tostring(text or "")
+    if not StatusLabel then return end
+    pcall(function()
+        StatusLabel.Text = State.StatusText
+        local col = StatusColor(State.StatusText)
+        TweenService:Create(StatusDot, TweenInfo.new(0.25), { BackgroundColor3 = col }):Play()
+        TweenService:Create(StatusStroke, TweenInfo.new(0.25), { Color = col }):Play()
+    end)
+end
+
+local function InitStatusBanner()
+    if not Config.EnableStatusBanner then return end
+    pcall(function()
+        local pgui = LocalPlayer:WaitForChild("PlayerGui", 10)
+        if not pgui then return end
+
+        local gui = Instance.new("ScreenGui")
+        gui.Name = "SAB_StatusBanner_" .. tostring(math.random(1000, 9999))
+        gui.ResetOnSpawn = false
+        gui.IgnoreGuiInset = true
+        gui.DisplayOrder = 999
+        gui.Parent = pgui
+        table.insert(CreatedESPInstances, gui)
+
+        local banner = Instance.new("Frame")
+        banner.Name = "Banner"
+        banner.AnchorPoint = Vector2.new(0.5, 0)
+        banner.Position = UDim2.new(0.5, 0, 0, 56)
+        banner.Size = UDim2.new(0, 0, 0, 36)
+        banner.AutomaticSize = Enum.AutomaticSize.X
+        banner.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+        banner.BackgroundTransparency = 0.1
+        banner.BorderSizePixel = 0
+        banner.Active = true
+        banner.Draggable = true
+        banner.Parent = gui
+
+        Instance.new("UICorner", banner).CornerRadius = UDim.new(1, 0)
+
+        local bg = Instance.new("UIGradient", banner)
+        bg.Rotation = 0
+        bg.Color = ColorSequence.new({
+            ColorSequenceKeypoint.new(0, Color3.fromRGB(26, 30, 48)),
+            ColorSequenceKeypoint.new(1, Color3.fromRGB(12, 14, 22)),
+        })
+
+        StatusStroke = Instance.new("UIStroke", banner)
+        StatusStroke.Thickness = 1.6
+        StatusStroke.Color = Color3.fromRGB(150, 160, 175)
+        StatusStroke.Transparency = 0.15
+
+        local pad = Instance.new("UIPadding", banner)
+        pad.PaddingLeft = UDim.new(0, 14)
+        pad.PaddingRight = UDim.new(0, 18)
+
+        local layout = Instance.new("UIListLayout", banner)
+        layout.FillDirection = Enum.FillDirection.Horizontal
+        layout.VerticalAlignment = Enum.VerticalAlignment.Center
+        layout.Padding = UDim.new(0, 10)
+
+        StatusDot = Instance.new("Frame")
+        StatusDot.Size = UDim2.new(0, 10, 0, 10)
+        StatusDot.BackgroundColor3 = Color3.fromRGB(150, 160, 175)
+        StatusDot.BorderSizePixel = 0
+        StatusDot.LayoutOrder = 1
+        StatusDot.Parent = banner
+        Instance.new("UICorner", StatusDot).CornerRadius = UDim.new(1, 0)
+
+        StatusLabel = Instance.new("TextLabel")
+        StatusLabel.Size = UDim2.new(0, 0, 1, 0)
+        StatusLabel.AutomaticSize = Enum.AutomaticSize.X
+        StatusLabel.BackgroundTransparency = 1
+        StatusLabel.Font = Enum.Font.GothamMedium
+        StatusLabel.TextSize = 14
+        StatusLabel.TextColor3 = Color3.fromRGB(235, 240, 250)
+        StatusLabel.TextXAlignment = Enum.TextXAlignment.Left
+        StatusLabel.LayoutOrder = 2
+        StatusLabel.Text = State.StatusText
+        StatusLabel.Parent = banner
+
+        -- Chấm trạng thái nhấp nháy nhẹ cho sinh động
+        task.spawn(function()
+            local info = TweenInfo.new(0.8, Enum.EasingStyle.Sine, Enum.EasingDirection.InOut)
+            while gui.Parent do
+                local t1 = TweenService:Create(StatusDot, info, { BackgroundTransparency = 0.65 })
+                t1:Play()
+                t1.Completed:Wait()
+                if not gui.Parent then break end
+                local t2 = TweenService:Create(StatusDot, info, { BackgroundTransparency = 0 })
+                t2:Play()
+                t2.Completed:Wait()
+            end
+        end)
+
+        -- Nút bật/tắt banner (luôn hiện, kéo thả được). PC: phím RightControl
+        local toggle = Instance.new("TextButton")
+        toggle.Name = "ToggleBanner"
+        toggle.Size = UDim2.new(0, 34, 0, 34)
+        toggle.Position = UDim2.new(0, 14, 0, 112)
+        toggle.BackgroundColor3 = Color3.fromRGB(14, 16, 26)
+        toggle.BackgroundTransparency = 0.1
+        toggle.BorderSizePixel = 0
+        toggle.Font = Enum.Font.GothamBold
+        toggle.TextSize = 13
+        toggle.Text = "UI"
+        toggle.TextColor3 = Color3.fromRGB(235, 240, 250)
+        toggle.AutoButtonColor = true
+        toggle.Active = true
+        toggle.Draggable = true
+        toggle.Parent = gui
+        Instance.new("UICorner", toggle).CornerRadius = UDim.new(1, 0)
+        local toggleStroke = Instance.new("UIStroke", toggle)
+        toggleStroke.Thickness = 1.6
+        toggleStroke.Color = Color3.fromRGB(80, 200, 255)
+
+        local function ToggleBanner()
+            banner.Visible = not banner.Visible
+            toggle.TextColor3 = banner.Visible and Color3.fromRGB(235, 240, 250) or Color3.fromRGB(120, 125, 140)
+            toggleStroke.Color = banner.Visible and Color3.fromRGB(80, 200, 255) or Color3.fromRGB(90, 95, 110)
+        end
+
+        toggle.Activated:Connect(ToggleBanner)
+
+        local UserInputService = game:GetService("UserInputService")
+        table.insert(ActiveConnections, UserInputService.InputBegan:Connect(function(input, processed)
+            if processed then return end
+            if input.KeyCode == Enum.KeyCode.RightControl then
+                ToggleBanner()
+            end
+        end))
+
+        SetStatus(State.StatusText)
+    end)
+end
+
+local function MarkWorking(jobName)
+    State.BusyTask = true
+    State.CurrentJob = jobName or "Working"
+    if jobName == "Rebirthing" then
+        SetStatus("Đang Rebirth...")
+    elseif jobName == "Buying" then
+        SetStatus("Đang mua Pet...")
+    end
+    ResetKeepAliveTimer()
+end
+
+local function MarkFree()
+    State.BusyTask = false
+    State.CurrentJob = "Idle"
+    SetStatus("Đang chờ...")
+    ResetKeepAliveTimer()
+end
+
+local function RandWait(base, variance)
+    task.wait(base + (math.random() * (variance or 0.18)))
+end
+
+local function StripRichText(str)
+    return tostring(str):gsub("<[^>]+>", ""):gsub("^%s*(.-)%s*$", "%1")
+end
+
+-- ============================================================================
+-- 2. HỆ THỐNG ESP TRỰC QUAN (BASE ESP & TARGET ESP + BEAM CHỈ HƯỚNG)
+-- ============================================================================
+local BaseESPPart = nil
+local BaseESPLabel = nil
+local TargetESPPart = nil
+local TargetESPLabel = nil
+local TargetBeam = nil
+local PlayerAttachment = nil
+
+local function InitESPSystem()
+    if not Config.EnableESP then return end
+    pcall(function()
+        local folder = Instance.new("Folder")
+        folder.Name = "SAB_VisualTracker_" .. tostring(math.random(1000, 9999))
+        folder.Parent = workspace
+        table.insert(CreatedESPInstances, folder)
+
+        -- Điểm neo ESP Base
+        BaseESPPart = Instance.new("Part")
+        BaseESPPart.Name = "BaseAnchorESP"
+        BaseESPPart.Size = Vector3.new(1, 1, 1)
+        BaseESPPart.Transparency = 1
+        BaseESPPart.Anchored = true
+        BaseESPPart.CanCollide = false
+        BaseESPPart.CanQuery = false
+        BaseESPPart.CanTouch = false
+        BaseESPPart.Position = Vector3.new(0, -500, 0)
+        BaseESPPart.Parent = folder
+
+        local baseBb = Instance.new("BillboardGui")
+        baseBb.Size = UDim2.new(0, 220, 0, 50)
+        baseBb.StudsOffset = Vector3.new(0, 4.5, 0)
+        baseBb.AlwaysOnTop = true
+        baseBb.Parent = BaseESPPart
+
+        BaseESPLabel = Instance.new("TextLabel")
+        BaseESPLabel.Size = UDim2.new(1, 0, 1, 0)
+        BaseESPLabel.BackgroundTransparency = 0.25
+        BaseESPLabel.BackgroundColor3 = Color3.fromRGB(15, 65, 25)
+        BaseESPLabel.TextColor3 = Color3.fromRGB(85, 255, 127)
+        BaseESPLabel.TextStrokeTransparency = 0.2
+        BaseESPLabel.Font = Enum.Font.GothamBold
+        BaseESPLabel.TextScaled = true
+        BaseESPLabel.Text = "[BASE CỦA BẠN]\nĐang định vị..."
+        BaseESPLabel.Parent = baseBb
+
+        -- Điểm neo ESP Target
+        TargetESPPart = Instance.new("Part")
+        TargetESPPart.Name = "TargetAnchorESP"
+        TargetESPPart.Size = Vector3.new(1, 1, 1)
+        TargetESPPart.Transparency = 1
+        TargetESPPart.Anchored = true
+        TargetESPPart.CanCollide = false
+        TargetESPPart.CanQuery = false
+        TargetESPPart.CanTouch = false
+        TargetESPPart.Position = Vector3.new(0, -500, 0)
+        TargetESPPart.Parent = folder
+
+        local targetAtt = Instance.new("Attachment")
+        targetAtt.Parent = TargetESPPart
+
+        local targetBb = Instance.new("BillboardGui")
+        targetBb.Size = UDim2.new(0, 240, 0, 46)
+        targetBb.StudsOffset = Vector3.new(0, 3.0, 0)
+        targetBb.AlwaysOnTop = true
+        targetBb.Parent = TargetESPPart
+
+        TargetESPLabel = Instance.new("TextLabel")
+        TargetESPLabel.Size = UDim2.new(1, 0, 1, 0)
+        TargetESPLabel.BackgroundTransparency = 0.25
+        TargetESPLabel.BackgroundColor3 = Color3.fromRGB(60, 45, 10)
+        TargetESPLabel.TextColor3 = Color3.fromRGB(255, 230, 80)
+        TargetESPLabel.TextStrokeTransparency = 0.2
+        TargetESPLabel.Font = Enum.Font.GothamBold
+        TargetESPLabel.TextScaled = true
+        TargetESPLabel.Text = "[TARGET]\nĐang chờ..."
+        TargetESPLabel.Parent = targetBb
+
+        TargetBeam = Instance.new("Beam")
+        TargetBeam.FaceCamera = true
+        TargetBeam.Width0 = 0.35
+        TargetBeam.Width1 = 0.35
+        TargetBeam.Color = ColorSequence.new(Color3.fromRGB(255, 220, 50))
+        TargetBeam.Transparency = NumberSequence.new(0.15)
+        TargetBeam.Attachment1 = targetAtt
+        TargetBeam.Parent = TargetESPPart
+    end)
+end
+
+local function UpdateBaseESP(pos, statusText)
+    if not Config.EnableESP or not BaseESPPart or not BaseESPLabel then return end
+    pcall(function()
+        if pos then
+            BaseESPPart.Position = pos + Vector3.new(0, 2, 0)
+            BaseESPLabel.Text = "[BASE CỦA BẠN]\n" .. (statusText or "Đã khóa chuẩn")
+        end
+    end)
+end
+
+local function UpdateTargetESP(pos, actionText)
+    if pos then SetStatus(actionText or "Đang di chuyển") end
+    if not Config.EnableESP or not TargetESPPart or not TargetESPLabel then return end
+    pcall(function()
+        local char = LocalPlayer.Character
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if root then
+            if not PlayerAttachment or PlayerAttachment.Parent ~= root then
+                PlayerAttachment = Instance.new("Attachment")
+                PlayerAttachment.Name = "SAB_PlayerAtt"
+                PlayerAttachment.Parent = root
+                table.insert(CreatedESPInstances, PlayerAttachment)
+                if TargetBeam then
+                    TargetBeam.Attachment0 = PlayerAttachment
+                end
+            end
+        end
+        if pos then
+            TargetESPPart.Position = pos + Vector3.new(0, 1.5, 0)
+            TargetESPLabel.Text = "[TARGET]\n" .. tostring(actionText or "Đang di chuyển")
+            if TargetBeam then TargetBeam.Enabled = true end
+        else
+            TargetESPPart.Position = Vector3.new(0, -500, 0)
+            if TargetBeam then TargetBeam.Enabled = false end
+        end
+    end)
+end
+
+InitESPSystem()
+InitStatusBanner()
+
+-- ============================================================================
+-- 3. BỘ NHỚ ĐỆM ĐỐI TƯỢNG & BỘ LỌC CHỐNG NHẦM BẢNG XẾP HẠNG (LEADERBOARD)
+-- ============================================================================
+local TrackedPrompts = {}
+local TrackedLabels = {}
+local TrackedTouchPads = {}
+
+-- Kiểm tra xem một đối tượng có thuộc Bảng Xếp Hạng (Leaderboard) hay không
+local function IsPartOfLeaderboard(obj)
+    if not obj then return false end
+    -- Mọi bảng xếp hạng trên tường đều dùng SurfaceGui hoặc có tên Leaderboard/Top/Rank
+    if obj:FindFirstAncestorOfClass("SurfaceGui") then
+        return true
+    end
+    local curr = obj
+    while curr and curr ~= workspace do
+        local nLow = curr.Name:lower()
+        if nLow:find("leaderboard") or nLow:find("bảng xếp hạng") or nLow:find("top") or nLow:find("global") or nLow:find("rank") or nLow:find("statboard") or nLow:find("displayboard") then
+            return true
+        end
+        curr = curr.Parent
+    end
+    return false
+end
+
+local function RegisterInstance(obj)
+    if not obj then return end
+    if obj:IsA("ProximityPrompt") then
+        TrackedPrompts[obj] = true
+    elseif obj:IsA("TextLabel") then
+        if not IsPartOfLeaderboard(obj) then
+            TrackedLabels[obj] = true
+        end
+    elseif obj:IsA("TouchTransmitter") and obj.Parent and obj.Parent:IsA("BasePart") then
+        if not IsPartOfLeaderboard(obj.Parent) then
+            TrackedTouchPads[obj.Parent] = true
+        end
+    end
+end
+
+local function UnregisterInstance(obj)
+    if not obj then return end
+    if obj:IsA("ProximityPrompt") then
+        TrackedPrompts[obj] = nil
+    elseif obj:IsA("TextLabel") then
+        TrackedLabels[obj] = nil
+    elseif obj:IsA("BasePart") then
+        TrackedTouchPads[obj] = nil
+    elseif obj:IsA("TouchTransmitter") and obj.Parent then
+        TrackedTouchPads[obj.Parent] = nil
+    end
+end
+
+for idx, obj in ipairs(workspace:GetDescendants()) do
+    RegisterInstance(obj)
+    if idx % 700 == 0 then
+        task.wait()
+    end
+end
+AddConnection(workspace.DescendantAdded:Connect(RegisterInstance))
+AddConnection(workspace.DescendantRemoving:Connect(UnregisterInstance))
+
+local pguiInit = LocalPlayer:FindFirstChild("PlayerGui")
+if pguiInit then
+    for idx, obj in ipairs(pguiInit:GetDescendants()) do
+        RegisterInstance(obj)
+        if idx % 700 == 0 then
+            task.wait()
+        end
+    end
+    AddConnection(pguiInit.DescendantAdded:Connect(RegisterInstance))
+    AddConnection(pguiInit.DescendantRemoving:Connect(UnregisterInstance))
+end
+
+-- ============================================================================
+-- 4. CHỐNG AFK AN TOÀN
+-- ============================================================================
+AddConnection(LocalPlayer.Idled:Connect(function()
+    if not Config.Enabled or State.Finished or not IsSessionActive() then return end
+    pcall(function()
+        local char = LocalPlayer.Character
+        local hum = char and char:FindFirstChildOfClass("Humanoid")
+        local root = char and char:FindFirstChild("HumanoidRootPart")
+        if hum and root then
+            local offset = Vector3.new(math.random(-3, 3), 0, math.random(-3, 3))
+            hum:MoveTo(root.Position + offset)
+        end
+    end)
+end))
+
+-- ============================================================================
+-- 5. BẢNG DỮ LIỆU REBIRTH 1 ĐẾN 10 & TỪ KHÓA NHẬN DIỆN
+-- ============================================================================
+local RebirthTable = {
+    [1]  = { Cash = 5e5,    Pets = {"Trippi Troppi", "Tung Tung Tung Sahur", "Gangster Footera"} },
+    [2]  = { Cash = 3e6,    Pets = {"Brr Brr Patapim", "Boneca Ambalabu"} },
+    [3]  = { Cash = 12.5e6, Pets = {"Trulimero Trulicina", "Chimpanzini Bananini"} },
+    [4]  = { Cash = 35e6,   Pets = {"Chef Crabracadabra", "Glorbo Fruttodrillo"} },
+    [5]  = { Cash = 100e6,  Pets = {"Frigo Camelo", "Orangutini Ananassini"} },
+    [6]  = { Cash = 350e6,  Pets = {"Bombardiro Crocodilo"} },
+    [7]  = { Cash = 1e9,    Pets = {"Bombombini Gusini"} },
+    [8]  = { Cash = 5e9,    Pets = {"Te Te Te Sahur"} },
+    [9]  = { Cash = 25e9,   Pets = {"Cocofanto Elefanto"} },
+    [10] = { Cash = 250e9,  Pets = {"Girafa Celestre"} },
+}
+
+local PetKeywords = {
+    ["Trippi Troppi"]        = {"trippi troppi", "trippi"},
+    ["Tung Tung Tung Sahur"] = {"tung tung tung sahur", "tung tung"},
+    ["Gangster Footera"]     = {"gangster footera", "footera"},
+    ["Brr Brr Patapim"]      = {"brr brr patapim", "patapim", "brr brr"},
+    ["Boneca Ambalabu"]      = {"boneca ambalabu", "ambalabu", "boneca"},
+    ["Trulimero Trulicina"]  = {"trulimero trulicina", "trulimero", "trulicina"},
+    ["Chimpanzini Bananini"] = {"chimpanzini bananini", "chimpanzini"},
+    ["Chef Crabracadabra"]   = {"chef crabracadabra", "crabracadabra", "đầu bếp crab", "chef crab"},
+    ["Glorbo Fruttodrillo"]  = {"glorbo fruttodrillo", "fruttodrillo", "glorbo"},
+    ["Frigo Camelo"]         = {"frigo camelo", "frigo", "camelo", "lạc đà"},
+    ["Orangutini Ananassini"]= {"orangutini ananassini", "orangutini", "ananassini", "đười ươi"},
+    ["Bombardiro Crocodilo"] = {"bombardiro crocodilo", "bombardiro", "crocodilo", "cá sấu"},
+    ["Bombombini Gusini"]    = {"bombombini gusini", "bombombini", "gusini", "ngỗng"},
+    ["Te Te Te Sahur"]       = {"te te te sahur", "te te te"},
+    ["Cocofanto Elefanto"]   = {"cocofanto elefanto", "cocofanto", "elefanto", "cocofanto voi", "fanto voi"},
+    ["Girafa Celestre"]      = {"girafa celestre", "girafa", "celestre", "hươu cao cổ"},
+}
+
+local ForbiddenNonRebirthSubstrings = {
+    "tralalero",
+    "tralala",
+    "tralalita",
+    "bananita",
+    "dolphinita",
+    "cá heo",
+    "pandaccini",
+    "noobini",
+    "pizzanini",
+    "lirili",
+    "larila",
+    "cappuccino",
+    "assassino",
+    "ballerina",
+    "cappuccina",
+    "brri brri",
+    "bicus",
+    "dicus",
+    "ta ta ta",
+    "garama",
+    "madundung",
+    "la vaca",
+    "saturno",
+}
+
+local AllKnownPets = {}
+local PetStageMap = {}
+
+for stageIdx, data in pairs(RebirthTable) do
+    for _, petName in ipairs(data.Pets) do
+        local low = petName:lower()
+        AllKnownPets[low] = petName
+        PetStageMap[low] = stageIdx
+    end
+end
+
+local function MatchCanonicalPetName(rawText)
+    if not rawText or rawText == "" then return nil end
+    local low = StripRichText(rawText):lower()
+
+    for _, badWord in ipairs(ForbiddenNonRebirthSubstrings) do
+        if low:find(badWord, 1, true) then
+            return nil
+        end
+    end
+
+    for canonical, kwList in pairs(PetKeywords) do
+        if low:find(canonical:lower(), 1, true) then
+            return canonical
+        end
+        for _, kw in ipairs(kwList) do
+            if low:find(kw, 1, true) then
+                return canonical
+            end
+        end
+    end
+    return nil
+end
+
+local Multipliers = {
+    k = 1e3, m = 1e6, b = 1e9, t = 1e12, qa = 1e15, qi = 1e18,
+}
+
+local function ParseNumber(text)
+    local clean = StripRichText(text):gsub(",", ""):gsub("%$", ""):lower()
+    local numStr, suffix = clean:match("([%d%.]+)%s*([a-z]*)")
+    local num = tonumber(numStr)
+    if not num then return 0 end
+    return num * (Multipliers[suffix] or 1)
+end
+
+local function ParseIncomeRate(text)
+    local clean = StripRichText(text):gsub(",", ""):gsub("%$", ""):lower()
+    if not clean:find("/s") and not clean:find("per sec") then return 0 end
+    -- Chặn các dòng trên bảng xếp hạng có số thứ tự như "1. CoolSABDad 18.94T/s"
+    if not clean:find("%$") and clean:find("t/s") then return 0 end
+    local numStr, suffix = clean:match("([%d%.]+)%s*([a-z]*)%s*/s")
+    if not numStr then
+        numStr, suffix = clean:match("([%d%.]+)%s*([a-z]*)")
+    end
+    local num = tonumber(numStr)
+    if not num then return 0 end
+    return num * (Multipliers[suffix] or 1)
+end
+
+-- ============================================================================
+-- 6. ĐỊNH VỊ CHÍNH XÁC PLOT CĂN CỨ CỦA BẠN (KHÔNG NHẦM CĂN CỨ TRỐNG / BẢNG TOP)
+-- ============================================================================
+local function GetCurrentRebirth()
+    local stats = LocalPlayer:FindFirstChild("leaderstats")
+    if stats then
+        for _, child in ipairs(stats:GetChildren()) do
+            local n = child.Name:lower()
+            if n:find("rebirth") or n:find("tái sinh") then
+                return tonumber(child.Value) or ParseNumber(child.Value)
+            end
+        end
+    end
+    local attr = LocalPlayer:GetAttribute("Rebirths") or LocalPlayer:GetAttribute("Rebirth")
+    return tonumber(attr) or 0
+end
+
+local function GetCurrentCash()
+    local stats = LocalPlayer:FindFirstChild("leaderstats")
+    if stats then
+        for _, child in ipairs(stats:GetChildren()) do
+            local n = child.Name:lower()
+            if n:find("cash") or n:find("money") or n:find("coin") or n:find("dollar") or n:find("tiền") then
+                if child:IsA("NumberValue") or child:IsA("IntValue") then
+                    return tonumber(child.Value) or 0
+                else
+                    return ParseNumber(child.Value)
+                end
+            end
+        end
+    end
+    local attr = LocalPlayer:GetAttribute("Cash") or LocalPlayer:GetAttribute("Money")
+    if attr then return tonumber(attr) or ParseNumber(attr) end
+
+    local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+    if pgui then
+        for _, lbl in ipairs(pgui:GetDescendants()) do
+            if lbl:IsA("TextLabel") and lbl.Visible then
+                local txt = StripRichText(lbl.Text)
+                local low = txt:lower()
+                local curStr = txt:match("^%$%s*([%d%.KMBTQaQikmbt]+)%s*/%s*%$")
+                if curStr then
+                    local val = ParseNumber(curStr)
+                    if val > 0 then return val end
+                elseif txt:sub(1, 1) == "$" and not low:find("/s") and not low:find("/") and not low:find("collect") and not low:find("thu thập") then
+                    local val = ParseNumber(txt)
+                    if val >= 0 then return val end
+                end
+            end
+        end
+    end
+    return 0
+end
+
+local function ResolveAdorneeToPart(adornee)
+    if not adornee then return nil end
+    if adornee:IsA("BasePart") then
+        return adornee
+    elseif adornee:IsA("Attachment") then
+        return adornee:FindFirstAncestorWhichIsA("BasePart")
+    elseif adornee:IsA("Model") then
+        return adornee.PrimaryPart or adornee:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function GetPartFromGuiOrModel(obj)
+    if not obj then return nil end
+    if obj:IsA("BillboardGui") or obj:IsA("SurfaceGui") then
+        local resolved = ResolveAdorneeToPart(obj.Adornee)
+        if resolved then return resolved end
+        if obj.Parent then
+            local p = ResolveAdorneeToPart(obj.Parent)
+            if p then return p end
+        end
+    end
+    local gui = obj:FindFirstAncestorWhichIsA("LayerCollector")
+    if gui and (gui:IsA("BillboardGui") or gui:IsA("SurfaceGui")) then
+        if gui.Adornee then
+            local resolved = ResolveAdorneeToPart(gui.Adornee)
+            if resolved then return resolved end
+        end
+        if gui.Parent then
+            local p = ResolveAdorneeToPart(gui.Parent)
+            if p then return p end
+        end
+    end
+    local p = obj:FindFirstAncestorWhichIsA("BasePart")
+    if p then return p end
+
+    local m = obj:FindFirstAncestorOfClass("Model")
+    if m and m ~= workspace then
+        if m.PrimaryPart then return m.PrimaryPart end
+        return m:FindFirstChildWhichIsA("BasePart", true)
+    end
+    return nil
+end
+
+local function GetModelFromGuiOrPart(obj)
+    if not obj then return nil end
+    local part = GetPartFromGuiOrModel(obj)
+    if part then
+        local m = part:FindFirstAncestorOfClass("Model")
+        if m and m ~= workspace then return m end
+    end
+    return obj:FindFirstAncestorOfClass("Model")
+end
+
+-- Lấy đúng Model/Folder của riêng từng căn cứ (Plot)
+local function GetIndividualPlotContainer(partOrModel)
+    if not partOrModel then return nil end
+    local curr = partOrModel
+    local candidate = nil
+    while curr and curr ~= workspace do
+        local nLow = curr.Name:lower()
+        if nLow == "bases" or nLow == "plots" or nLow == "tycoons" or nLow == "map" or nLow == "world" then
+            break
+        end
+        if curr:IsA("Model") or curr:IsA("Folder") then
+            candidate = curr
+        end
+        curr = curr.Parent
+    end
+    return candidate
+end
+
+-- ===== Nhận diện CHÍNH XÁC biển tên "Căn cứ của <tên mình>" =====
+local function NormalizeSpaces(str)
+    return (str:gsub("^%s+", ""):gsub("%s+$", ""))
+end
+
+local function IsMyBaseSignText(text)
+    local low = StripRichText(text):lower()
+    local owner = low:match("^căn cứ của (.+)$") or low:match("^cơ sở của (.+)$") or low:match("^(.+)'s base$")
+    if not owner then return false end
+    owner = NormalizeSpaces(owner)
+    return owner == LocalPlayer.Name:lower() or owner == LocalPlayer.DisplayName:lower()
+end
+
+local function FindMySignPartStrict(char, deep)
+    for lbl in pairs(TrackedLabels) do
+        if lbl.Parent and lbl.Text ~= "" and IsMyBaseSignText(lbl.Text) then
+            local part = GetPartFromGuiOrModel(lbl)
+            if part and not (char and part:IsDescendantOf(char)) then
+                return part
+            end
+        end
+    end
+    if deep then
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("TextLabel") and obj.Text ~= "" and IsMyBaseSignText(obj.Text) then
+                local part = GetPartFromGuiOrModel(obj)
+                if part and not (char and part:IsDescendantOf(char)) then
+                    return part
+                end
+            end
+        end
+    end
+    return nil
+end
+
+local function ContainerHasMySign(container)
+    if not container or not container.Parent then return false end
+    for _, d in ipairs(container:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" and IsMyBaseSignText(d.Text) then
+            return true
+        end
+    end
+    return false
+end
+
+local function ContainerLooksEmpty(container)
+    if not container or not container.Parent then return false end
+    for _, d in ipairs(container:GetDescendants()) do
+        if d:IsA("TextLabel") and d.Text ~= "" then
+            local low = StripRichText(d.Text):lower()
+            if low:find("căn cứ trống", 1, true) or low:find("empty base", 1, true) then
+                return true
+            end
+        end
+    end
+    return false
+end
+
+local function GetMyHomeAnchorPosition()
+    if State.HomeAnchorPos and State.MyBaseContainer and State.MyBaseContainer.Parent then
+        -- Kiểm tra lại định kỳ: nếu biển tên thật của mình nằm ở Plot khác -> bỏ khóa cũ, khóa lại
+        if (os.clock() - State.LastBaseVerify) > 4.0 then
+            State.LastBaseVerify = os.clock()
+            local realSign = FindMySignPartStrict(LocalPlayer.Character, false)
+            if realSign then
+                local realContainer = GetIndividualPlotContainer(realSign)
+                if realContainer and realContainer ~= State.MyBaseContainer then
+                    State.HomeAnchorPos = nil
+                    State.MyBaseContainer = nil
+                    State.CachedOtherBases = {}
+                    State.LastBaseRefresh = 0
+                end
+            end
+        end
+        if State.HomeAnchorPos and State.MyBaseContainer and State.MyBaseContainer.Parent then
+            return State.HomeAnchorPos
+        end
+    end
+
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return nil end
+
+    local pName = LocalPlayer.Name:lower()
+    local dName = LocalPlayer.DisplayName:lower()
+
+    local mySignPart = FindMySignPartStrict(char, true)
+    local lockedByName = mySignPart ~= nil
+
+    -- 1. Tìm qua biểu tượng "Căn cứ của bạn" (BillboardGui) hoặc biển tên "Căn cứ của [Tên bạn]"
+    for lbl in pairs(TrackedLabels) do
+        if mySignPart then break end
+        if lbl.Parent and lbl.Text ~= "" then
+            local low = StripRichText(lbl.Text):lower()
+            if low:find("căn cứ của bạn", 1, true)
+               or low:find("can cu cua ban", 1, true)
+               or low:find("your base", 1, true)
+               or low:find("căn cứ của " .. pName, 1, true)
+               or low:find("căn cứ của " .. dName, 1, true)
+               or low:find("cơ sở của " .. pName, 1, true)
+               or low:find("cơ sở của " .. dName, 1, true)
+               or low:find(pName .. "'s base", 1, true)
+               or low:find(dName .. "'s base", 1, true) then
+                local part = GetPartFromGuiOrModel(lbl)
+                if part and not part:IsDescendantOf(char) and not IsPartOfLeaderboard(part) then
+                    mySignPart = part
+                    break
+                end
+            end
+        end
+    end
+
+    -- Ứng viên dự phòng (không khớp tên) mà nằm trong Plot "Căn cứ trống" -> loại bỏ, tránh khóa nhầm
+    if mySignPart and not lockedByName then
+        local cand = GetIndividualPlotContainer(mySignPart)
+        if cand and not ContainerHasMySign(cand) and ContainerLooksEmpty(cand) then
+            mySignPart = nil
+        end
+    end
+
+    -- 2. Quét cả các SurfaceGui trên bảng tên chính của căn cứ (nếu bảng tên căn cứ dùng SurfaceGui nhưng không phải Leaderboard)
+    if not mySignPart then
+        for _, obj in ipairs(workspace:GetDescendants()) do
+            if obj:IsA("TextLabel") and obj.Text ~= "" then
+                local low = StripRichText(obj.Text):lower()
+                if low:find("căn cứ của bạn", 1, true)
+                   or low:find("your base", 1, true)
+                   or low:find("căn cứ của " .. pName, 1, true)
+                   or low:find("căn cứ của " .. dName, 1, true)
+                   or low:find("cơ sở của " .. pName, 1, true)
+                   or low:find("cơ sở của " .. dName, 1, true)
+                   or low:find(pName .. "'s base", 1, true)
+                   or low:find(dName .. "'s base", 1, true) then
+                    local part = GetPartFromGuiOrModel(obj)
+                    if part and not part:IsDescendantOf(char) then
+                        mySignPart = part
+                        break
+                    end
+                end
+            elseif (obj:IsA("ObjectValue") or obj:IsA("StringValue")) then
+                local nLow = obj.Name:lower()
+                if nLow == "owner" or nLow == "player" or nLow == "user" then
+                    if obj.Value == LocalPlayer or tostring(obj.Value):lower() == pName then
+                        local plotModel = obj:FindFirstAncestorOfClass("Model")
+                        if plotModel then
+                            mySignPart = plotModel.PrimaryPart or plotModel:FindFirstChildWhichIsA("BasePart", true)
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if mySignPart then
+        local plotContainer = GetIndividualPlotContainer(mySignPart)
+        State.MyBaseContainer = plotContainer
+
+        -- Tìm tấm thảm cửa chính hoặc bệ thu tiền gần tâm Plot của mình nhất để đặt neo chuẩn ở mặt đất
+        local bestGroundPart = nil
+        local minDist = math.huge
+        if plotContainer then
+            for _, desc in ipairs(plotContainer:GetDescendants()) do
+                if desc:IsA("BasePart") then
+                    local nLow = desc.Name:lower()
+                    if nLow:find("collect") or nLow:find("zone") or nLow:find("pad") or nLow:find("spawn") or nLow:find("door") or nLow:find("entrance") then
+                        local d = (desc.Position - mySignPart.Position).Magnitude
+                        if d < minDist then
+                            minDist = d
+                            bestGroundPart = desc
+                        end
+                    end
+                end
+            end
+        end
+
+        local finalPos = bestGroundPart and bestGroundPart.Position or Vector3.new(mySignPart.Position.X, root.Position.Y, mySignPart.Position.Z)
+        State.HomeAnchorPos = Vector3.new(finalPos.X, root.Position.Y, finalPos.Z)
+        UpdateBaseESP(State.HomeAnchorPos, lockedByName and "Đã khóa chuẩn" or "Đã khóa Base")
+        State.LastBaseVerify = os.clock()
+        return State.HomeAnchorPos
+    end
+
+    return nil
+end
+
+local function GetOtherZonePositions()
+    if (os.clock() - State.LastBaseRefresh) < 8.0 and #State.CachedOtherBases > 0 then
+        return State.CachedOtherBases
+    end
+    State.LastBaseRefresh = os.clock()
+
+    local myHome = GetMyHomeAnchorPosition()
+    local otherZones = {}
+    if not myHome then return otherZones end
+
+    local pName = LocalPlayer.Name:lower()
+    local dName = LocalPlayer.DisplayName:lower()
+
+    for _, obj in ipairs(workspace:GetDescendants()) do
+        if obj:IsA("TextLabel") and obj.Text ~= "" then
+            local low = StripRichText(obj.Text):lower()
+            if (low:find("căn cứ trống", 1, true) or low:find("empty base", 1, true) or low:find("căn cứ của ", 1, true) or low:find("cơ sở của ", 1, true) or low:find("'s base", 1, true))
+               and not low:find(pName, 1, true) and not low:find(dName, 1, true) and not low:find("căn cứ của bạn", 1, true) then
+                local part = GetPartFromGuiOrModel(obj)
+                if part then
+                    local dFromMyZone = (Vector3.new(part.Position.X, 0, part.Position.Z) - Vector3.new(myHome.X, 0, myHome.Z)).Magnitude
+                    if dFromMyZone > 18.0 then
+                        table.insert(otherZones, part.Position)
+                    end
+                end
+            end
+        end
+    end
+
+    State.CachedOtherBases = otherZones
+    return otherZones
+end
+
+local function IsPositionInsideMyBase(pos, optionalInstance)
+    if optionalInstance and IsPartOfLeaderboard(optionalInstance) then
+        return false
+    end
+
+    local myHome = GetMyHomeAnchorPosition()
+    if not myHome then return false end
+
+    -- Nếu đã khóa được MyBaseContainer (Model của riêng căn cứ mình), bắt buộc đối tượng phải nằm trong container đó
+    if State.MyBaseContainer and State.MyBaseContainer.Parent and optionalInstance then
+        if optionalInstance:IsDescendantOf(State.MyBaseContainer) then
+            return true
+        end
+        -- Nếu đối tượng nằm trong một Plot khác của workspace thì loại ngay lập tức
+        local otherPlot = GetIndividualPlotContainer(optionalInstance)
+        if otherPlot and otherPlot ~= State.MyBaseContainer then
+            return false
+        end
+    end
+
+    local distToMe = (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(myHome.X, 0, myHome.Z)).Magnitude
+    if distToMe > (Config.BaseRadius or 68.0) then
+        return false
+    end
+
+    local otherZones = GetOtherZonePositions()
+    for _, oZone in ipairs(otherZones) do
+        local distToOther = (Vector3.new(pos.X, 0, pos.Z) - Vector3.new(oZone.X, 0, oZone.Z)).Magnitude
+        if distToOther + 4.0 < distToMe then
+            return false
+        end
+    end
+
+    return true
+end
+
+-- ============================================================================
+-- 7. PHÂN BIỆT CHÍNH XÁC PET TRÊN THẢM ĐỎ VS PET ĐẶT TRONG NHÀ
+-- ============================================================================
+local function IsModelPlacedInBase(model, refPartPos)
+    if not model or IsPartOfLeaderboard(model) then return false end
+
+    if State.MyBaseContainer and model:IsDescendantOf(State.MyBaseContainer) then
+        for _, p in ipairs(model:GetDescendants()) do
+            if p:IsA("ProximityPrompt") and p.Enabled then
+                local act = StripRichText(p.ActionText):lower()
+                if act:find("buy", 1, true) or act:find("mua", 1, true) or act:find("purchase", 1, true) then
+                    return false
+                end
+            end
+        end
+        return true
+    end
+
+    for _, desc in ipairs(model:GetDescendants()) do
+        if desc:IsA("TextLabel") and desc.Text ~= "" then
+            local tLow = StripRichText(desc.Text):lower()
+            if tLow:find("thu thập") or tLow:find("thu thap") or tLow:find("collect") then
+                return true
+            end
+        elseif desc:IsA("ProximityPrompt") and desc.Enabled then
+            local act = StripRichText(desc.ActionText):lower()
+            local obj = StripRichText(desc.ObjectText):lower()
+            if act:find("buy", 1, true) or act:find("mua", 1, true) or act:find("purchase", 1, true) then
+                return false
+            end
+            local baseWords = {
+                "pick", "carry", "hold", "grab", "equip", "take", "move", "store", "remove",
+                "cầm", "nhặt", "bế", "lấy", "cất", "thu hồi", "di chuyển",
+                "sell", "bán", "steal", "trộm", "cướp", "lock", "khóa"
+            }
+            for _, w in ipairs(baseWords) do
+                if act:find(w, 1, true) or obj:find(w, 1, true) then
+                    return true
+                end
+            end
+        end
+    end
+
+    local parent = model.Parent
+    while parent and parent ~= workspace do
+        local pLow = parent.Name:lower()
+        if pLow:find("slot") or pLow:find("stand") or pLow:find("podium") or pLow:find("pedestal") or pLow:find("pad") or pLow:find("plot") or pLow:find("base") or pLow:find("animals") or pLow:find("pets") or pLow:find("brainrots") then
+            return true
+        end
+        parent = parent.Parent
+    end
+
+    return false
+end
+
+local function IsGenuineConveyorBuyPrompt(prompt)
+    if not prompt or not prompt.Parent or not prompt.Enabled then return false end
+    if IsPartOfLeaderboard(prompt) then return false end
+    local model = prompt:FindFirstAncestorOfClass("Model")
+    if not model or model == LocalPlayer.Character then return false end
+    if IsModelPlacedInBase(model) then return false end
+
+    local act = StripRichText(prompt.ActionText):lower()
+    local obj = StripRichText(prompt.ObjectText):lower()
+    if act:find("buy", 1, true) or act:find("mua", 1, true) or act:find("purchase", 1, true) or obj:find("%$") then
+        return true
+    end
+
+    if MatchCanonicalPetName(model.Name) or MatchCanonicalPetName(obj) or MatchCanonicalPetName(act) then
+        return true
+    end
+    for _, d in ipairs(model:GetDescendants()) do
+        if d:IsA("TextLabel") and MatchCanonicalPetName(d.Text) then
+            return true
+        end
+    end
+
+    return false
+end
+
+local function UnequipHeldPetIfAny()
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (char and hum) then return end
+    for _, child in ipairs(char:GetChildren()) do
+        if child:IsA("Tool") then
+            pcall(function() hum:UnequipTools() end)
+            break
+        end
+    end
+end
+
+-- ============================================================================
+-- 8. TARGET VỀ BASE & THU TIỀN (CÓ PATHFINDING VÒNG QUA TƯỜNG BẢNG XẾP HẠNG)
+-- ============================================================================
+local function FindAllCollectPointsInMyBase()
+    local homePos = GetMyHomeAnchorPosition()
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (homePos and root) then return nil, 0 end
+
+    local highMSPets = {}
+    local collectPads = {}
+    local seenPadParts = {}
+
+    -- 1. Nếu đã khóa được MyBaseContainer, quét trực tiếp tất cả các bệ thu tiền bên trong Base của mình
+    if State.MyBaseContainer and State.MyBaseContainer.Parent then
+        for _, desc in ipairs(State.MyBaseContainer:GetDescendants()) do
+            if desc:IsA("TouchTransmitter") and desc.Parent and desc.Parent:IsA("BasePart") then
+                local padPart = desc.Parent
+                local n = padPart.Name:lower()
+                if not seenPadParts[padPart] and not n:find("lock") and not n:find("khóa") and not n:find("laser") and padPart.Size.X < 18 and padPart.Size.Z < 18 then
+                    seenPadParts[padPart] = true
+                    table.insert(collectPads, {
+                        Pad = padPart,
+                        Amount = 0,
+                    })
+                end
+            elseif desc:IsA("TextLabel") and desc.Text ~= "" and not IsPartOfLeaderboard(desc) then
+                local clean = StripRichText(desc.Text)
+                local low = clean:lower()
+                if (low:find("thu thập") or low:find("thu thap") or low:find("collect"))
+                   and not low:find("khu vực") and not low:find("khu vuc") and not low:find("zone") then
+                    local amount = ParseNumber(clean)
+                    local padPart = GetPartFromGuiOrModel(desc)
+                    if padPart and not seenPadParts[padPart] then
+                        seenPadParts[padPart] = true
+                        table.insert(collectPads, {
+                            Pad = padPart,
+                            Amount = amount,
+                        })
+                    end
+                elseif low:find("/s") and clean:find("%$") then
+                    local rate = ParseIncomeRate(clean)
+                    if rate > 0 then
+                        local petPart = GetPartFromGuiOrModel(desc)
+                        if petPart then
+                            table.insert(highMSPets, {
+                                Part = petPart,
+                                Rate = rate,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    -- 2. Quét bổ sung qua TrackedLabels / TrackedTouchPads (đã lọc sạch Leaderboard)
+    for lbl in pairs(TrackedLabels) do
+        if lbl.Parent and lbl.Text ~= "" and not IsPartOfLeaderboard(lbl) then
+            local clean = StripRichText(lbl.Text)
+            local low = clean:lower()
+            local gui = lbl:FindFirstAncestorWhichIsA("LayerCollector")
+
+            -- Bắt buộc phải là BillboardGui (Pet thật) và có ký hiệu $, tuyệt đối không lấy SurfaceGui của Bảng Xếp Hạng
+            if low:find("/s") and clean:find("%$") and (not gui or gui:IsA("BillboardGui")) then
+                local rate = ParseIncomeRate(clean)
+                if rate > 0 then
+                    local petPart = GetPartFromGuiOrModel(gui or lbl)
+                    if petPart and IsPositionInsideMyBase(petPart.Position, petPart) then
+                        local model = GetModelFromGuiOrPart(lbl)
+                        if model and IsModelPlacedInBase(model, petPart.Position) then
+                            table.insert(highMSPets, {
+                                Part = petPart,
+                                Rate = rate,
+                            })
+                        end
+                    end
+                end
+            elseif (low:find("thu thập") or low:find("thu thap") or low:find("collect"))
+               and not low:find("khu vực") and not low:find("khu vuc") and not low:find("zone") then
+                local amount = ParseNumber(clean)
+                local padPart = GetPartFromGuiOrModel(gui or lbl)
+                if padPart and not seenPadParts[padPart] and IsPositionInsideMyBase(padPart.Position, padPart) then
+                    seenPadParts[padPart] = true
+                    table.insert(collectPads, {
+                        Pad = padPart,
+                        Amount = amount,
+                    })
+                end
+            end
+        end
+    end
+
+    for padPart in pairs(TrackedTouchPads) do
+        if padPart.Parent and not seenPadParts[padPart] and not IsPartOfLeaderboard(padPart) then
+            local n = padPart.Name:lower()
+            if not n:find("lock") and not n:find("khóa") and not n:find("laser") and not n:find("zone") and padPart.Size.X < 18 and padPart.Size.Z < 18 then
+                if IsPositionInsideMyBase(padPart.Position, padPart) then
+                    seenPadParts[padPart] = true
+                    table.insert(collectPads, {
+                        Pad = padPart,
+                        Amount = 0,
+                    })
+                end
+            end
+        end
+    end
+
+    -- Ưu tiên 1: CHỈ target vào Pet có $/s cao nhất trong Base để nhận tiền
+    table.sort(collectPads, function(a, b) return a.Amount > b.Amount end)
+    table.sort(highMSPets, function(a, b) return a.Rate > b.Rate end)
+    if #highMSPets > 0 then
+        local targetPet = highMSPets[1]
+        local petLabel = "Thu tiền Pet cao nhất (" .. tostring(math.floor(targetPet.Rate)) .. "/s)"
+
+        local closestPad = nil
+        local minDist = 18
+        for _, item in ipairs(collectPads) do
+            local d = (targetPet.Part.Position - item.Pad.Position).Magnitude
+            if d < minDist then
+                minDist = d
+                closestPad = item.Pad
+            end
+        end
+
+        if closestPad then
+            return { Position = closestPad.Position, Label = petLabel }, #highMSPets
+        else
+            local dirToHome = Vector3.new(homePos.X - targetPet.Part.Position.X, 0, homePos.Z - targetPet.Part.Position.Z)
+            local stepFront = dirToHome.Magnitude > 0.5 and (dirToHome.Unit * 3.5) or Vector3.zero
+            return {
+                Position = Vector3.new(targetPet.Part.Position.X, root.Position.Y, targetPet.Part.Position.Z) + stepFront,
+                Label = petLabel
+            }, #highMSPets
+        end
+    end
+
+    -- Ưu tiên 2 (dự phòng, chỉ khi không nhận diện được pet nào): tuần tra các bệ trong Base
+    if #collectPads > 0 then
+        local idx = ((State.PatrolIndex - 1) % #collectPads) + 1
+        State.PatrolIndex = State.PatrolIndex + 1
+        return { Position = collectPads[idx].Pad.Position, Label = "Tuần tra bệ Base #" .. tostring(idx) }, 0
+    end
+
+    -- Ưu tiên 3: Nếu đang ở ngoài đường/thảm đỏ, bắt buộc quay về tâm Base của mình
+    if (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(homePos.X, 0, homePos.Z)).Magnitude > 8.0 then
+        return { Position = homePos, Label = "Quay về Base của bạn" }, 0
+    end
+
+    return nil, 0
+end
+
+-- Di chuyển thông minh: kết hợp đi trực tiếp và tự động tìm đường vòng (Pathfinding) khi vướng tường Bảng Xếp Hạng
+local function WalkSmartToPoint(targetPos, stopRadius, maxTime, targetLabel)
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root and targetPos) then return false end
+
+    UpdateTargetESP(targetPos, targetLabel or "Đang về Base")
+
+    local radius = stopRadius or 2.6
+    local timeout = maxTime or 7.5
+    local startTime = os.clock()
+    local lastPos = root.Position
+    local stuckTime = os.clock()
+
+    -- Kiểm tra xem có vật cản lớn (như tường Bảng Xếp Hạng) chắn ngay trước mặt không
+    local rayParams = RaycastParams.new()
+    rayParams.FilterType = Enum.RaycastFilterType.Exclude
+    rayParams.FilterDescendantsInstances = {char}
+
+    local dir = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+    local rayHit = workspace:Raycast(root.Position + Vector3.new(0, 2, 0), dir.Unit * math.min(dir.Magnitude, 25), rayParams)
+
+    if rayHit and rayHit.Instance and rayHit.Instance.CanCollide and dir.Magnitude > 10 then
+        local ok, path = pcall(function()
+            local p = PathfindingService:CreatePath({
+                AgentRadius = 2.2,
+                AgentHeight = 5.0,
+                AgentCanJump = true,
+            })
+            p:ComputeAsync(root.Position, targetPos)
+            return p
+        end)
+
+        if ok and path and path.Status == Enum.PathStatus.Success then
+            local waypoints = path:GetWaypoints()
+            for i = 2, #waypoints do
+                if not (Config.Enabled and not State.Finished and IsSessionActive()) then break end
+                if (os.clock() - startTime) >= timeout then break end
+                local wp = waypoints[i]
+                if wp.Action == Enum.PathWaypointAction.Jump then
+                    hum.Jump = true
+                end
+                hum:MoveTo(wp.Position)
+                local wpStart = os.clock()
+                while (os.clock() - wpStart) < 1.2 do
+                    if not root.Parent then break end
+                    local d = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(wp.Position.X, 0, wp.Position.Z)).Magnitude
+                    if d <= 3.2 then break end
+                    task.wait(0.08)
+                end
+                local totalFlatDist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
+                if totalFlatDist <= radius then
+                    return true
+                end
+            end
+        end
+    end
+
+    while Config.Enabled and not State.Finished and IsSessionActive() and (os.clock() - startTime < timeout) do
+        char = LocalPlayer.Character
+        hum = char and char:FindFirstChildOfClass("Humanoid")
+        root = char and char:FindFirstChild("HumanoidRootPart")
+        if not (hum and root) then return false end
+
+        local flatDist = (Vector3.new(root.Position.X, 0, root.Position.Z) - Vector3.new(targetPos.X, 0, targetPos.Z)).Magnitude
+        if flatDist <= radius then
+            return true
+        end
+
+        local st = hum:GetState()
+        if st == Enum.HumanoidStateType.FallingDown or st == Enum.HumanoidStateType.Ragdoll or hum.Sit then
+            hum.Jump = true
+        end
+
+        -- Nếu bị kẹt vào tường > 1 giây, tự động lách ngang sang 2 bên để thoát góc tường Bảng Xếp Hạng
+        if (root.Position - lastPos).Magnitude < 0.45 then
+            if (os.clock() - stuckTime) > 1.0 then
+                hum.Jump = true
+                local moveDir = Vector3.new(targetPos.X - root.Position.X, 0, targetPos.Z - root.Position.Z)
+                if moveDir.Magnitude > 0.1 then
+                    local perp = Vector3.new(-moveDir.Unit.Z, 0, moveDir.Unit.X)
+                    local sideSign = (math.random(1, 2) == 1) and 1 or -1
+                    local sidestepPos = root.Position + (perp * (12.0 * sideSign)) - (moveDir.Unit * 4.0)
+                    hum:MoveTo(sidestepPos)
+                    RandWait(0.55, 0.15)
+                end
+                stuckTime = os.clock()
+            end
+        else
+            lastPos = root.Position
+            stuckTime = os.clock()
+        end
+
+        hum:MoveTo(Vector3.new(targetPos.X, root.Position.Y, targetPos.Z))
+        task.wait(0.15)
+    end
+
+    return false
+end
+
+local function GetRebirthUICashStatus()
+    local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pgui then return false, nil end
+
+    for _, lbl in ipairs(pgui:GetDescendants()) do
+        if lbl:IsA("TextLabel") and lbl.Visible and lbl.Text ~= "" then
+            local clean = StripRichText(lbl.Text)
+            local curStr, reqStr = clean:match("%$%s*([%d%.KMBTQaQikmbt]+)%s*/%s*%$%s*([%d%.KMBTQaQikmbt]+)")
+            if curStr and reqStr then
+                local curVal = ParseNumber(curStr)
+                local reqVal = ParseNumber(reqStr)
+                if reqVal > 0 then
+                    return (curVal >= reqVal), reqVal
+                end
+            end
+        end
+    end
+
+    return false, nil
+end
+
+local function AutoWalkAndCollectCash()
+    if not Config.Enabled or not Config.AutoCollectCash or State.BusyTask or State.Finished or not IsSessionActive() then
+        return
+    end
+
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    if not (root and hum) then return end
+
+    local currentRb = GetCurrentRebirth()
+    local nextStep = RebirthTable[currentRb + 1]
+    if not nextStep then return end
+
+    local currentCash = GetCurrentCash()
+    local uiCashReady, uiReqCash = GetRebirthUICashStatus()
+    local requiredCash = uiReqCash or nextStep.Cash
+
+    -- Khi số tiền chưa đủ đáp ứng nhu cầu Rebirth tiếp theo -> Ép Target quay về Base thu tiền
+    if currentCash < requiredCash and not uiCashReady then
+        local targetPad = FindAllCollectPointsInMyBase()
+        if targetPad and targetPad.Position then
+            MarkWorking("Collecting")
+            local padPos = targetPad.Position
+            local padLabel = targetPad.Label or "Về Base nhận tiền"
+
+            if State.HomeAnchorPos and (root.Position - padPos).Magnitude > 28 and (root.Position - State.HomeAnchorPos).Magnitude > 10 then
+                WalkSmartToPoint(State.HomeAnchorPos, 4.5, 6.0, "Về cửa chính Base")
+            end
+
+            local reached = WalkSmartToPoint(padPos, Config.CollectTouchRadius, 7.0, padLabel)
+            if reached then
+                local dx = 1.8 + (math.random() * 0.6)
+                local dz = 1.8 + (math.random() * 0.6)
+                hum:MoveTo(padPos + Vector3.new(dx, 0, 0))
+                RandWait(0.3, 0.1)
+                hum:MoveTo(padPos + Vector3.new(-dx, 0, 0))
+                RandWait(0.3, 0.1)
+                hum:MoveTo(padPos + Vector3.new(0, 0, dz))
+                RandWait(0.3, 0.1)
+                hum:MoveTo(padPos + Vector3.new(0, 0, -dz))
+                RandWait(0.3, 0.1)
+            end
+
+            MarkFree()
+        end
+    end
+end
+
+-- ============================================================================
+-- 9. QUÉT PET TRONG BASE & TỰ ĐỘNG MUA PET TRÊN BĂNG CHUYỀN
+-- ============================================================================
+local function ExtractPetInfo(model)
+    local rawModelName = StripRichText(model.Name)
+    local bestName = MatchCanonicalPetName(rawModelName)
+    local price = 0
+    local rate = 0
+
+    for _, desc in ipairs(model:GetDescendants()) do
+        if desc:IsA("TextLabel") and desc.Text ~= "" then
+            local txt = StripRichText(desc.Text)
+            local low = txt:lower()
+
+            local matched = MatchCanonicalPetName(txt)
+            if matched then
+                bestName = matched
+            end
+
+            if low:find("/s") then
+                local r = ParseIncomeRate(txt)
+                if r > 0 then rate = r end
+            elseif (txt:find("%$") or low:find("price") or low:find("giá")) and not low:find("collect") and not low:find("thu thập") then
+                local p = ParseNumber(txt)
+                if p > 0 then price = p end
+            end
+        elseif desc:IsA("ProximityPrompt") then
+            local objTxt = StripRichText(desc.ObjectText)
+            local actTxt = StripRichText(desc.ActionText)
+            local matchedObj = MatchCanonicalPetName(objTxt) or MatchCanonicalPetName(actTxt)
+            if matchedObj then
+                bestName = matchedObj
+            end
+            if price == 0 then
+                local p = ParseNumber(actTxt)
+                if p == 0 then p = ParseNumber(objTxt) end
+                if p > 0 then price = p end
+            end
+        end
+    end
+
+    return bestName or rawModelName, price, rate
+end
+
+local function GetOwnedPetsInBase()
+    local owned = {}
+    local rebirthPetCountInBase = 0
+    local totalAnyPetInBase = 0
+    local homePos = GetMyHomeAnchorPosition()
+
+    if homePos then
+        local seenKeys = {}
+
+        if State.MyBaseContainer and State.MyBaseContainer.Parent then
+            for _, desc in ipairs(State.MyBaseContainer:GetDescendants()) do
+                if desc:IsA("TextLabel") and desc.Text ~= "" and not IsPartOfLeaderboard(desc) then
+                    local clean = StripRichText(desc.Text)
+                    if clean:lower():find("/s") and clean:find("%$") then
+                        totalAnyPetInBase = totalAnyPetInBase + 1
+                    end
+                    local matched = MatchCanonicalPetName(clean)
+                    if matched then
+                        local model = GetModelFromGuiOrPart(desc) or desc
+                        if not seenKeys[model] then
+                            seenKeys[model] = true
+                            owned[matched] = (owned[matched] or 0) + 1
+                            State.GlobalPurchasedLock[matched:lower()] = true
+                            rebirthPetCountInBase = rebirthPetCountInBase + 1
+                        end
+                    end
+                elseif desc:IsA("Model") and desc ~= LocalPlayer.Character and not seenKeys[desc] then
+                    local matched = MatchCanonicalPetName(desc.Name)
+                    if matched then
+                        seenKeys[desc] = true
+                        owned[matched] = (owned[matched] or 0) + 1
+                        State.GlobalPurchasedLock[matched:lower()] = true
+                        rebirthPetCountInBase = rebirthPetCountInBase + 1
+                    end
+                end
+            end
+        end
+
+        for lbl in pairs(TrackedLabels) do
+            if lbl.Parent and lbl.Text ~= "" and not IsPartOfLeaderboard(lbl) then
+                local txt = StripRichText(lbl.Text)
+                local matched = MatchCanonicalPetName(txt)
+                if matched then
+                    local part = GetPartFromGuiOrModel(lbl)
+                    local model = GetModelFromGuiOrPart(lbl)
+                    local trackKey = model or part or lbl
+
+                    if part and model ~= LocalPlayer.Character and not seenKeys[trackKey] then
+                        if IsPositionInsideMyBase(part.Position, part) then
+                            local hasActiveConveyorBuy = false
+                            if model then
+                                for _, p in ipairs(model:GetDescendants()) do
+                                    if p:IsA("ProximityPrompt") and p.Enabled then
+                                        local act = StripRichText(p.ActionText):lower()
+                                        if act:find("buy", 1, true) or act:find("mua", 1, true) or act:find("purchase", 1, true) then
+                                            hasActiveConveyorBuy = true
+                                            break
+                                        end
+                                    end
+                                end
+                            end
+
+                            if not hasActiveConveyorBuy or IsModelPlacedInBase(model, part.Position) then
+                                seenKeys[trackKey] = true
+                                owned[matched] = (owned[matched] or 0) + 1
+                                State.GlobalPurchasedLock[matched:lower()] = true
+                                rebirthPetCountInBase = rebirthPetCountInBase + 1
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    for _, container in ipairs({LocalPlayer.Character, LocalPlayer:FindFirstChild("Backpack")}) do
+        if container then
+            for _, obj in ipairs(container:GetDescendants()) do
+                local matched = MatchCanonicalPetName(obj.Name)
+                if matched then
+                    owned[matched] = (owned[matched] or 0) + 1
+                    State.GlobalPurchasedLock[matched:lower()] = true
+                end
+            end
+        end
+    end
+
+    local now = os.clock()
+    for kLow, expireTime in pairs(State.PendingTransitLock) do
+        if now < expireTime then
+            local canonical = AllKnownPets[kLow] or MatchCanonicalPetName(kLow) or kLow
+            owned[canonical] = (owned[canonical] or 0) + 1
+            State.GlobalPurchasedLock[kLow] = true
+        else
+            State.PendingTransitLock[kLow] = nil
+        end
+    end
+
+    for kLow, isLocked in pairs(State.GlobalPurchasedLock) do
+        if isLocked then
+            local canonical = AllKnownPets[kLow] or MatchCanonicalPetName(kLow) or kLow
+            if not owned[canonical] then
+                owned[canonical] = 1
+            end
+        end
+    end
+
+    return owned, rebirthPetCountInBase, totalAnyPetInBase
+end
+
+local function HasRequiredPetAlready(reqName, ownedPets)
+    local canonicalReq = MatchCanonicalPetName(reqName) or reqName
+    local reqLow = canonicalReq:lower()
+
+    if State.GlobalPurchasedLock[reqLow] then
+        return true
+    end
+    if State.PendingTransitLock[reqLow] and os.clock() < State.PendingTransitLock[reqLow] then
+        return true
+    end
+    if ownedPets[canonicalReq] and ownedPets[canonicalReq] >= 1 then
+        return true
+    end
+    if ownedPets[reqName] and ownedPets[reqName] >= 1 then
+        return true
+    end
+    for ownedName, qty in pairs(ownedPets) do
+        if qty >= 1 and (ownedName:lower() == reqLow or MatchCanonicalPetName(ownedName) == canonicalReq) then
+            return true
+        end
+    end
+    return false
+end
+
+local function TriggerPromptHumanized(prompt, targetPart)
+    if not IsGenuineConveyorBuyPrompt(prompt) then return false end
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root and targetPart) then return false end
+
+    local realMaxDist = math.min(prompt.MaxActivationDistance or 10, Config.MaxPromptDistance)
+    if (root.Position - targetPart.Position).Magnitude > realMaxDist then
+        return false
+    end
+
+    hum:MoveTo(root.Position + ((targetPart.Position - root.Position).Unit * 0.5))
+    task.wait(0.12 + (math.random() * 0.06))
+
+    local holdTime = prompt.HoldDuration or 0
+    if typeof(fireproximityprompt) == "function" then
+        pcall(function()
+            fireproximityprompt(prompt)
+        end)
+        RandWait(math.max(holdTime, 0.25), 0.1)
+    else
+        pcall(function()
+            prompt:InputHoldBegin()
+            RandWait(holdTime + 0.18, 0.08)
+            prompt:InputHoldEnd()
+        end)
+    end
+    return true
+end
+
+local function FindConveyorPets(allowStarterAny)
+    local list = {}
+    local seen = {}
+
+    for prompt in pairs(TrackedPrompts) do
+        if prompt.Parent and IsGenuineConveyorBuyPrompt(prompt) then
+            local model = prompt:FindFirstAncestorOfClass("Model")
+            if model and not seen[model] and not State.BoughtModels[model] and model ~= LocalPlayer.Character then
+                local failCount = State.FailedBuyCount[model] or 0
+                if failCount < (Config.MaxFailedBuyAttempts or 2) then
+                    seen[model] = true
+                    local part = model.PrimaryPart
+                        or (prompt.Parent and prompt.Parent:IsA("BasePart") and prompt.Parent)
+                        or (prompt.Parent and prompt.Parent.Parent and prompt.Parent.Parent:IsA("BasePart") and prompt.Parent.Parent)
+                        or model:FindFirstChildWhichIsA("BasePart", true)
+
+                    if part then
+                        local name, price, rate = ExtractPetInfo(model)
+                        local canonical = MatchCanonicalPetName(name)
+                        if canonical then
+                            local cLow = canonical:lower()
+                            if AllKnownPets[cLow] and not State.GlobalPurchasedLock[cLow] then
+                                table.insert(list, {
+                                    Model = model,
+                                    Part = part,
+                                    Prompt = prompt,
+                                    Name = canonical,
+                                    Price = price,
+                                    Rate = rate,
+                                    IsStarter = false,
+                                })
+                            end
+                        elseif allowStarterAny and price > 0 and price <= 500 then
+                            table.insert(list, {
+                                Model = model,
+                                Part = part,
+                                Prompt = prompt,
+                                Name = name,
+                                Price = price,
+                                Rate = rate,
+                                IsStarter = true,
+                            })
+                        end
+                    end
+                end
+            end
+        end
+    end
+    return list
+end
+
+local function ScanAndWalkBuyPet()
+    if not Config.Enabled or State.BusyTask or State.Finished or not IsSessionActive() then return end
+
+    local currentRb = GetCurrentRebirth()
+    local maxRb = Config.TargetMaxRebirth or 10
+    if currentRb >= maxRb then return end
+
+    local nextStageIdx = currentRb + 1
+    local nextStep = RebirthTable[nextStageIdx]
+    if not nextStep then return end
+
+    local char = LocalPlayer.Character
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not root then return end
+
+    local cash = GetCurrentCash()
+    local ownedPets, rebirthPetCountInBase, totalAnyPetInBase = GetOwnedPetsInBase()
+
+    local needStarterPet = Config.AllowStarterPetWhenEmpty
+        and not State.StarterPetBought
+        and totalAnyPetInBase == 0
+        and rebirthPetCountInBase == 0
+        and cash > 0
+        and cash < 5000
+
+    local currentStageNeeded = {}
+    local missingCurrentCount = 0
+
+    if nextStageIdx == 1 then
+        if not HasRequiredPetAlready("Trippi Troppi", ownedPets) then
+            currentStageNeeded["trippi troppi"] = true
+            missingCurrentCount = missingCurrentCount + 1
+        end
+        local hasSecond = HasRequiredPetAlready("Tung Tung Tung Sahur", ownedPets)
+                       or HasRequiredPetAlready("Gangster Footera", ownedPets)
+        if not hasSecond then
+            currentStageNeeded["tung tung tung sahur"] = true
+            currentStageNeeded["gangster footera"] = true
+            missingCurrentCount = missingCurrentCount + 1
+        end
+    else
+        for _, reqName in ipairs(nextStep.Pets) do
+            if not HasRequiredPetAlready(reqName, ownedPets) then
+                currentStageNeeded[reqName:lower()] = true
+                missingCurrentCount = missingCurrentCount + 1
+            end
+        end
+    end
+
+    local futureStageNeeded = {}
+    local maxAllowed = Config.MaxTotalOwnedPetsInBase or 12
+    local canPreBuyFuture = Config.PreBuyFutureRebirthPets
+                        and ((rebirthPetCountInBase + missingCurrentCount) < maxAllowed)
+
+    if canPreBuyFuture then
+        for futureIdx = (currentRb + 2), maxRb do
+            local fStep = RebirthTable[futureIdx]
+            if fStep then
+                for _, fPetName in ipairs(fStep.Pets) do
+                    if not HasRequiredPetAlready(fPetName, ownedPets) then
+                        futureStageNeeded[fPetName:lower()] = futureIdx
+                    end
+                end
+            end
+        end
+    end
+
+    local conveyorPets = FindConveyorPets(needStarterPet)
+    if #conveyorPets == 0 then return end
+
+    local bestTarget = nil
+    local bestScore = math.huge
+
+    for _, item in ipairs(conveyorPets) do
+        if item.IsStarter then
+            if needStarterPet and cash >= item.Price then
+                local dist = (root.Position - item.Part.Position).Magnitude
+                local score = 9000 + dist
+                if score < bestScore then
+                    bestScore = score
+                    bestTarget = item
+                end
+            end
+        else
+            local itemLow = item.Name:lower()
+            local petStage = PetStageMap[itemLow]
+
+            if petStage and petStage > currentRb then
+                local canAfford = (item.Price == 0) or (cash >= item.Price)
+                local alreadyLocked = HasRequiredPetAlready(item.Name, ownedPets) or (State.GlobalPurchasedLock[itemLow] == true)
+
+                if canAfford and not alreadyLocked then
+                    local dist = (root.Position - item.Part.Position).Magnitude
+
+                    if currentStageNeeded[itemLow] then
+                        local score = dist
+                        if score < bestScore then
+                            bestScore = score
+                            bestTarget = item
+                        end
+                    elseif futureStageNeeded[itemLow] then
+                        local fIdx = futureStageNeeded[itemLow]
+                        local score = 5000 + (fIdx * 100) + dist
+                        if score < bestScore then
+                            bestScore = score
+                            bestTarget = item
+                        end
+                    end
+                end
+            end
+        end
+    end
+
+    if bestTarget then
+        MarkWorking("Buying")
+        local targetNameLow = bestTarget.Name:lower()
+        local targetStage = PetStageMap[targetNameLow] or (currentRb + 1)
+
+        local startTime = os.clock()
+
+        while Config.Enabled
+            and not State.Finished
+            and IsSessionActive()
+            and bestTarget.Model
+            and bestTarget.Model.Parent
+            and bestTarget.Prompt
+            and bestTarget.Prompt.Parent
+            and bestTarget.Prompt.Enabled
+            and IsGenuineConveyorBuyPrompt(bestTarget.Prompt)
+            and (os.clock() - startTime < 9.5) do
+
+            if not bestTarget.IsStarter then
+                local currentOwned = GetOwnedPetsInBase()
+                if HasRequiredPetAlready(bestTarget.Name, currentOwned) then
+                    break
+                end
+            end
+
+            local c = LocalPlayer.Character
+            local hum = c and c:FindFirstChildOfClass("Humanoid")
+            local r = c and c:FindFirstChild("HumanoidRootPart")
+            if not (hum and r) then break end
+
+            UpdateTargetESP(bestTarget.Part.Position, "Mua Pet: " .. tostring(bestTarget.Name))
+
+            local maxSafeDist = math.min(bestTarget.Prompt.MaxActivationDistance or 10, Config.MaxPromptDistance)
+            local dist = (r.Position - bestTarget.Part.Position).Magnitude
+
+            if dist <= maxSafeDist then
+                local triggered = TriggerPromptHumanized(bestTarget.Prompt, bestTarget.Part)
+                if triggered then
+                    if bestTarget.IsStarter then
+                        State.StarterPetBought = true
+                    else
+                        State.GlobalPurchasedLock[targetNameLow] = true
+                        State.PendingTransitLock[targetNameLow] = os.clock() + 120.0
+                        if targetStage == 1 and (targetNameLow == "tung tung tung sahur" or targetNameLow == "gangster footera") then
+                            State.GlobalPurchasedLock["tung tung tung sahur"] = true
+                            State.GlobalPurchasedLock["gangster footera"] = true
+                            State.PendingTransitLock["tung tung tung sahur"] = os.clock() + 120.0
+                            State.PendingTransitLock["gangster footera"] = os.clock() + 120.0
+                        end
+                    end
+                    State.BoughtModels[bestTarget.Model] = true
+                    RandWait(0.55, 0.2)
+                    break
+                end
+            else
+                local vel = bestTarget.Part.AssemblyLinearVelocity or Vector3.zero
+                hum:MoveTo(bestTarget.Part.Position + (vel * 0.22))
+            end
+            task.wait(0.16)
+        end
+
+        MarkFree()
+    end
+end
+
+-- ============================================================================
+-- 10. GIỮ KẾT NỐI MỖI 4 - 5 PHÚT 1 LẦN
+-- ============================================================================
+local function Gentle5MinKeepAlive()
+    if not Config.Enabled or not Config.Enable5MinKeepAlive or State.Finished or not IsSessionActive() then
+        return
+    end
+
+    if State.BusyTask or State.CurrentJob ~= "Idle" then
+        return
+    end
+    if os.clock() < State.NextKeepAliveTime then
+        return
+    end
+
+    State.NextKeepAliveTime = os.clock() + math.random(Config.MinKeepAliveInterval, Config.MaxKeepAliveInterval)
+
+    local char = LocalPlayer.Character
+    local hum = char and char:FindFirstChildOfClass("Humanoid")
+    local root = char and char:FindFirstChild("HumanoidRootPart")
+    if not (hum and root) then return end
+
+    local basePos = GetMyHomeAnchorPosition() or root.Position
+    local angle = math.random() * math.pi * 2
+    local stepDist = 2.8 + (math.random() * 2.2)
+    local targetPos = Vector3.new(
+        basePos.X + (math.cos(angle) * stepDist),
+        root.Position.Y,
+        basePos.Z + (math.sin(angle) * stepDist)
+    )
+
+    hum:MoveTo(targetPos)
+end
+
+-- ============================================================================
+-- 11. KÍCH HOẠT NÚT REBIRTH AN TOÀN
+-- ============================================================================
+local function FindRebirthButtons()
+    local pgui = LocalPlayer:FindFirstChild("PlayerGui")
+    if not pgui then return nil, nil end
+
+    local confirmBtn = nil
+    local sideMenuBtn = nil
+
+    for _, obj in ipairs(pgui:GetDescendants()) do
+        if obj:IsA("GuiButton") and obj.Visible then
+            local txt = obj:IsA("TextButton") and StripRichText(obj.Text):lower() or ""
+            local hasRebirthText = (txt == "rebirth" or txt == "tái sinh" or txt == "tai sinh")
+            if not hasRebirthText then
+                for _, child in ipairs(obj:GetDescendants()) do
+                    if child:IsA("TextLabel") then
+                        local cLow = StripRichText(child.Text):lower()
+                        if cLow == "rebirth" or cLow == "tái sinh" or cLow == "tai sinh" then
+                            hasRebirthText = true
+                            break
+                        end
+                    end
+                end
+            end
+
+            if hasRebirthText then
+                local isPopup = false
+                local curr = obj.Parent
+                while curr and curr ~= pgui do
+                    if curr:IsA("Frame") or curr:IsA("ImageLabel") or curr:IsA("CanvasGroup") then
+                        for _, sibling in ipairs(curr:GetDescendants()) do
+                            if sibling:IsA("TextLabel") then
+                                local sTxt = StripRichText(sibling.Text):lower()
+                                if sTxt:find("requirements") or sTxt:find("yêu cầu") or sTxt:find("you will lose") or sTxt:find("bạn sẽ mất") or sTxt:find("bạn sẽ mở khóa") then
+                                    isPopup = true
+                                    break
+                                end
+                            end
+                        end
+                    end
+                    if isPopup then break end
+                    curr = curr.Parent
+                end
+
+                if isPopup then
+                    confirmBtn = obj
+                else
+                    sideMenuBtn = obj
+                end
+            end
+        end
+    end
+
+    return confirmBtn, sideMenuBtn
+end
+
+local function ClickButtonSafe(btn)
+    if not btn or not btn.Parent or not btn.Visible then return false end
+
+    local fired = false
+    if typeof(firesignal) == "function" then
+        pcall(function()
+            firesignal(btn.Activated)
+            fired = true
+        end)
+        pcall(function()
+            firesignal(btn.MouseButton1Click)
+            fired = true
+        end)
+    end
+
+    if not fired and typeof(getconnections) == "function" then
+        pcall(function()
+            for _, conn in pairs(getconnections(btn.Activated)) do
+                if conn.Function then conn.Function() fired = true end
+            end
+            for _, conn in pairs(getconnections(btn.MouseButton1Click)) do
+                if conn.Function then conn.Function() fired = true end
+            end
+        end)
+    end
+
+    return fired
+end
+
+local function ExecuteRebirthNow()
+    MarkWorking("Rebirthing")
+    local confirmBtn, sideMenuBtn = FindRebirthButtons()
+
+    if not confirmBtn and sideMenuBtn then
+        ClickButtonSafe(sideMenuBtn)
+        RandWait(0.85, 0.25)
+        confirmBtn, _ = FindRebirthButtons()
+    end
+
+    if confirmBtn then
+        ClickButtonSafe(confirmBtn)
+    end
+    MarkFree()
+end
+
+-- ============================================================================
+-- THÔNG BÁO DISCORD WEBHOOK KHI ĐẠT REBIRTH MỤC TIÊU
+-- ============================================================================
+local function FormatBigNumber(n)
+    local units = { "", "K", "M", "B", "T", "Qa", "Qi", "Sx", "Sp", "Oc", "No", "Dc" }
+    local idx = 1
+    while n >= 1000 and idx < #units do
+        n = n / 1000
+        idx = idx + 1
+    end
+    return string.format("%.2f", n) .. units[idx]
+end
+
+local function FormatDuration(seconds)
+    seconds = math.max(0, math.floor(seconds))
+    return string.format("%dh %02dm %02ds", seconds // 3600, (seconds % 3600) // 60, seconds % 60)
+end
+
+local function SendRebirthWebhook(rebirth)
+    if not Config.EnableWebhook or State.WebhookSent then return end
+    if type(Config.WebhookUrl) ~= "string" or Config.WebhookUrl == "" then return end
+    State.WebhookSent = true
+
+    task.spawn(function()
+        pcall(function()
+            local HttpService = game:GetService("HttpService")
+            local httpRequest = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
+            if not httpRequest then return end
+
+            local payload = {
+                username = "yoruka.id",
+                embeds = {{
+                    title = "Hoàn thành Rebirth " .. tostring(rebirth) .. "!",
+                    color = 0x46EB8C,
+                    fields = {
+                        { name = "Tài khoản", value = LocalPlayer.Name .. " (" .. LocalPlayer.DisplayName .. ")", inline = true },
+                        { name = "Rebirth", value = tostring(rebirth), inline = true },
+                        { name = "Cash", value = "$" .. FormatBigNumber(GetCurrentCash()), inline = true },
+                        { name = "Thời gian chạy", value = FormatDuration(os.clock() - State.StartClock), inline = true },
+                    },
+                    footer = { text = "yoruka.id" },
+                    timestamp = DateTime.now():ToIsoDate(),
+                }},
+            }
+
+            httpRequest({
+                Url = Config.WebhookUrl,
+                Method = "POST",
+                Headers = { ["Content-Type"] = "application/json" },
+                Body = HttpService:JSONEncode(payload),
+            })
+        end)
+    end)
+end
+
+local function ProcessRebirthLoop()
+    if not Config.Enabled or State.Finished or not IsSessionActive() then return end
+
+    local currentRb = GetCurrentRebirth()
+    if currentRb >= Config.TargetMaxRebirth then
+        -- Đã đạt Rebirth mục tiêu: chỉ dừng Rebirth/mua Pet, KHÔNG tự thoát game
+        SendRebirthWebhook(currentRb)
+        if not State.BusyTask then
+            SetStatus("Đã đạt Rebirth " .. tostring(currentRb) .. " - hoàn thành")
+        end
+        return
+    end
+
+    if currentRb > State.LastRebirth then
+        State.LastRebirth = currentRb
+        State.StarterPetBought = false
+        for stageIdx = 1, currentRb do
+            local pastStep = RebirthTable[stageIdx]
+            if pastStep then
+                for _, pastPet in ipairs(pastStep.Pets) do
+                    local pLow = pastPet:lower()
+                    State.GlobalPurchasedLock[pLow] = nil
+                    State.PendingTransitLock[pLow] = nil
+                end
+            end
+        end
+        State.BoughtModels = {}
+        State.FailedBuyCount = {}
+    end
+
+    local nextStep = RebirthTable[currentRb + 1]
+    if not nextStep then return end
+
+    local currentCash = GetCurrentCash()
+    local uiCashReady, uiReqCash = GetRebirthUICashStatus()
+    local requiredCash = uiReqCash or nextStep.Cash
+    local cashReady = (currentCash >= requiredCash) or uiCashReady
+
+    local ownedPets = GetOwnedPetsInBase()
+    local hasAllPets = true
+
+    if (currentRb + 1) == 1 then
+        local hasTrippi = HasRequiredPetAlready("Trippi Troppi", ownedPets)
+        local hasSecond = HasRequiredPetAlready("Tung Tung Tung Sahur", ownedPets)
+                       or HasRequiredPetAlready("Gangster Footera", ownedPets)
+        hasAllPets = hasTrippi and hasSecond
+    else
+        for _, reqName in ipairs(nextStep.Pets) do
+            if not HasRequiredPetAlready(reqName, ownedPets) then
+                hasAllPets = false
+                break
+            end
+        end
+    end
+
+    if cashReady and hasAllPets then
+        if (os.clock() - State.LastRebirthAttempt) >= Config.RebirthCooldown then
+            State.LastRebirthAttempt = os.clock()
+            ExecuteRebirthNow()
+        end
+    end
+end
+
+-- ============================================================================
+-- 12. KHỞI CHẠY ĐỒNG BỘ
+-- ============================================================================
+GetMyHomeAnchorPosition()
+
+task.spawn(function()
+    while IsSessionActive() and not State.Finished do
+        RandWait(Config.CollectDelay, 0.25)
+        pcall(UnequipHeldPetIfAny)
+        pcall(AutoWalkAndCollectCash)
+    end
+end)
+
+task.spawn(function()
+    while IsSessionActive() and not State.Finished do
+        RandWait(Config.ScanDelay, 0.25)
+        pcall(ScanAndWalkBuyPet)
+    end
+end)
+
+task.spawn(function()
+    while IsSessionActive() and not State.Finished do
+        RandWait(Config.RebirthDelay, 0.35)
+        pcall(ProcessRebirthLoop)
+    end
+end)
+
+task.spawn(function()
+    while IsSessionActive() and not State.Finished do
+        RandWait(12.0, 3.0)
+        pcall(Gentle5MinKeepAlive)
+    end
+end)
